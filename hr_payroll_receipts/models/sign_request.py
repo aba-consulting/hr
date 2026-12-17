@@ -1,11 +1,18 @@
 import base64
 import io
 import logging
+import re
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 
 _logger = logging.getLogger(__name__)
+
+PAYROLL_MONTHS = {
+    1: 'ENERO', 2: 'FEBRERO', 3: 'MARZO', 4: 'ABRIL', 5: 'MAYO', 6: 'JUNIO',
+    7: 'JULIO', 8: 'AGOSTO', 9: 'SEPTIEMBRE', 10: 'OCTUBRE', 11: 'NOVIEMBRE', 12: 'DICIEMBRE',
+}
+PAYROLL_PERIOD_RE = re.compile(r'PERIODO ABONADO.{0,200}?\b(0[1-9]|1[0-2])/(20\d\d)\b', re.S | re.I)
 
 
 class SignRequest(models.Model):
@@ -33,10 +40,58 @@ class SignRequest(models.Model):
             return att.datas
         return False
 
+    @api.model
+    def _payroll_period_tag_name(self, text):
+        """Return the tag name (e.g. 'NOVIEMBRE 2026') for the period in a receipt text, or False."""
+        match = PAYROLL_PERIOD_RE.search(text or '')
+        if not match:
+            return False
+        return f"{PAYROLL_MONTHS[int(match.group(1))]} {match.group(2)}"
+
+    def _get_receipt_text(self):
+        """Return the text of the receipt PDF(s) of the template (available before completion)."""
+        self.ensure_one()
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return ''
+        texts = []
+        for sign_doc in self.sudo().template_id.document_ids:
+            data = sign_doc.attachment_id.datas
+            if not data:
+                continue
+            reader = PdfReader(io.BytesIO(base64.b64decode(data)))
+            texts.extend(page.extract_text() or '' for page in reader.pages)
+        return '\n'.join(texts)
+
+    def _add_payroll_period_tag(self):
+        """Add the receipt period tag (uppercase 'MES AAAA'), keeping any existing tag.
+
+        Returns the tag name added, or False when no period was found.
+        """
+        self.ensure_one()
+        tag_name = self._payroll_period_tag_name(self._get_receipt_text())
+        if not tag_name:
+            _logger.info("Sign request %s: no payroll period found, no tag added", self.id)
+            return False
+        Tag = self.env['sign.template.tag'].sudo()
+        tag = Tag.search([('name', '=ilike', tag_name)], limit=1) or Tag.create({'name': tag_name})
+        if tag not in self.sudo().template_tags:
+            self.sudo().write({'template_tags': [(4, tag.id)]})
+        return tag_name
+
     def write(self, vals):
         res = super().write(vals)
         if vals.get('state') != 'signed':
             return res
+
+        # 0. Tag with the receipt period; never block the signature
+        for sign_req in self:
+            try:
+                with self.env.cr.savepoint():
+                    sign_req._add_payroll_period_tag()
+            except Exception:
+                _logger.exception("Could not add payroll period tag to sign request %s", sign_req.id)
 
         # 1. Batch employer signatures
         batches = self.env['hr.payroll.receipt.batch'].sudo().search([
